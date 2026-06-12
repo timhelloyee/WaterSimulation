@@ -1,0 +1,648 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<title>Realistic Water Simulation</title>
+<style>
+  :root {
+    --panel-bg: rgba(8, 24, 38, 0.55);
+    --panel-border: rgba(160, 220, 255, 0.25);
+    --text: #eaf6ff;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 100%; height: 100%;
+    overflow: hidden;
+    background: #04121e;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    touch-action: none;
+    overscroll-behavior: none;
+    -webkit-user-select: none; user-select: none;
+  }
+  #water {
+    position: fixed; inset: 0;
+    width: 100%; height: 100%;
+    display: block;
+    touch-action: none;
+    cursor: crosshair;
+  }
+  #ui {
+    position: fixed;
+    top: max(12px, env(safe-area-inset-top));
+    left: max(12px, env(safe-area-inset-left));
+    z-index: 10;
+    color: var(--text);
+    background: var(--panel-bg);
+    border: 1px solid var(--panel-border);
+    border-radius: 14px;
+    padding: 12px 14px;
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    box-shadow: 0 8px 30px rgba(0,0,0,0.35);
+    max-width: 230px;
+    transition: opacity 0.5s;
+  }
+  #ui h1 {
+    font-size: 14px; font-weight: 600;
+    letter-spacing: 0.4px;
+    margin-bottom: 4px;
+    display: flex; align-items: center; gap: 6px;
+  }
+  #ui p { font-size: 11.5px; opacity: 0.75; line-height: 1.45; margin-bottom: 10px; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; }
+  button {
+    appearance: none;
+    border: 1px solid var(--panel-border);
+    background: rgba(120, 200, 255, 0.12);
+    color: var(--text);
+    font-size: 12px;
+    padding: 6px 12px;
+    border-radius: 9px;
+    cursor: pointer;
+    transition: background 0.2s, transform 0.1s;
+  }
+  button:hover { background: rgba(120, 200, 255, 0.25); }
+  button:active { transform: scale(0.96); }
+  button.on { background: rgba(120, 220, 255, 0.45); border-color: rgba(190, 235, 255, 0.6); }
+  #hint {
+    position: fixed;
+    bottom: max(26px, env(safe-area-inset-bottom));
+    left: 50%; transform: translateX(-50%);
+    z-index: 10;
+    color: var(--text);
+    background: var(--panel-bg);
+    border: 1px solid var(--panel-border);
+    border-radius: 999px;
+    padding: 9px 20px;
+    font-size: 13px;
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    white-space: nowrap;
+    pointer-events: none;
+    animation: pulse 2.4s ease-in-out infinite;
+    transition: opacity 0.8s;
+  }
+  @keyframes pulse { 0%,100% { opacity: 0.95; } 50% { opacity: 0.55; } }
+  #hint.hidden, #ui.hidden { opacity: 0; pointer-events: none; animation: none; }
+  #err {
+    position: fixed; inset: 0; z-index: 20;
+    display: none;
+    align-items: center; justify-content: center;
+    color: #ffd7d7; font-size: 15px; text-align: center;
+    padding: 30px; background: #1a0d10;
+  }
+</style>
+</head>
+<body>
+<canvas id="water"></canvas>
+
+<div id="ui">
+  <h1>💧 Water Simulation</h1>
+  <p>Real-time waves with refraction, caustics, depth absorption &amp; sun reflection.</p>
+  <div class="row">
+    <button id="btnRain">Rain</button>
+    <button id="btnCalm">Calm</button>
+  </div>
+</div>
+
+<div id="hint">Click &amp; drag — or touch &amp; slide — the water</div>
+<div id="err">Sorry — your browser doesn't support WebGL2 floating-point rendering, which this simulation needs.</div>
+
+<script>
+"use strict";
+
+/* ============================================================
+   Realistic interactive water:
+   - GPU wave-equation solver (ping-pong half-float textures)
+   - Render pass: refraction, depth-based absorption, caustics,
+     Fresnel sky reflection, sun glints, wave shadows, foam glow
+   ============================================================ */
+
+const canvas = document.getElementById("water");
+const gl = canvas.getContext("webgl2", {
+  antialias: false, depth: false, stencil: false,
+  alpha: false, preserveDrawingBuffer: false,
+  powerPreference: "high-performance"
+});
+
+function fail() { document.getElementById("err").style.display = "flex"; }
+if (!gl) { fail(); throw new Error("WebGL2 unavailable"); }
+if (!gl.getExtension("EXT_color_buffer_float") &&
+    !gl.getExtension("EXT_color_buffer_half_float")) {
+  fail(); throw new Error("Float render targets unavailable");
+}
+
+/* ---------- shader helpers ---------- */
+
+const VERT = `#version 300 es
+in vec2 a_pos;
+out vec2 v_uv;
+void main() { v_uv = a_pos * 0.5 + 0.5; gl_Position = vec4(a_pos, 0.0, 1.0); }`;
+
+function compile(type, src) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS))
+    throw new Error(gl.getShaderInfoLog(s) + "\n" + src);
+  return s;
+}
+function program(fragSrc) {
+  const p = gl.createProgram();
+  gl.attachShader(p, compile(gl.VERTEX_SHADER, VERT));
+  gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fragSrc));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS))
+    throw new Error(gl.getProgramInfoLog(p));
+  return p;
+}
+function uniforms(p) {
+  const u = {}, n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++) {
+    const info = gl.getActiveUniform(p, i);
+    u[info.name] = gl.getUniformLocation(p, info.name);
+  }
+  return u;
+}
+
+/* ---------- fullscreen quad ---------- */
+
+const quad = gl.createVertexArray();
+gl.bindVertexArray(quad);
+const vb = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, vb);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 3,-1, -1,3]), gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0);
+gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+/* ---------- simulation: wave equation ----------
+   sim texture: R = height, G = velocity            */
+
+const SIM_FS = `#version 300 es
+precision highp float;
+uniform sampler2D u_tex;
+uniform vec2 u_texel;
+in vec2 v_uv;
+out vec4 frag;
+void main() {
+  vec4 c = texture(u_tex, v_uv);
+  float l = texture(u_tex, v_uv - vec2(u_texel.x, 0.0)).r;
+  float r = texture(u_tex, v_uv + vec2(u_texel.x, 0.0)).r;
+  float b = texture(u_tex, v_uv - vec2(0.0, u_texel.y)).r;
+  float t = texture(u_tex, v_uv + vec2(0.0, u_texel.y)).r;
+  float average = (l + r + b + t) * 0.25;
+  float vel = c.g + (average - c.r) * 1.8;
+  /* nonlinear interaction: when two crests (or troughs) meet and
+     pile up past a threshold, the excess "spills" and radiates
+     secondary wavelets; opposing waves still cancel naturally */
+  float excess = max(abs(c.r) - 0.10, 0.0);
+  vel -= sign(c.r) * min(excess * excess * 6.0, 0.10);
+  vel *= 0.9975;                      /* viscosity damping */
+  vel = clamp(vel, -0.35, 0.35);      /* keep the field from running away */
+  float h = c.r + vel;
+  h *= 0.9994;                        /* slow settle back to flat */
+  /* light diffusion kills texel-scale checkerboard ringing */
+  h = mix(h, average, 0.035);
+  /* soft limiter: drains piled-up water smoothly instead of letting a
+     hard clamp carve flat plateaus that later burst into ring trains */
+  float over = max(abs(h) - 0.22, 0.0);
+  h -= sign(h) * over * 0.25;
+  h = clamp(h, -0.5, 0.5);
+  /* scrub NaN/Inf so the surface always recovers (NaN fails all compares) */
+  if (!(h   > -1.0 && h   < 1.0)) h   = 0.0;
+  if (!(vel > -1.0 && vel < 1.0)) vel = 0.0;
+  /* absorb at borders so waves don't ring against the walls */
+  vec2 edge = min(v_uv, 1.0 - v_uv);
+  float wall = smoothstep(0.0, 0.012, min(edge.x, edge.y));
+  frag = vec4(h * wall, vel * wall, 0.0, 1.0);
+}`;
+
+const DROP_FS = `#version 300 es
+precision highp float;
+uniform sampler2D u_tex;
+uniform vec2 u_center;
+uniform float u_radius;
+uniform float u_strength;
+uniform float u_aspect;
+in vec2 v_uv;
+out vec4 frag;
+void main() {
+  vec4 info = texture(u_tex, v_uv);
+  vec2 d = (v_uv - u_center) * vec2(u_aspect, 1.0);
+  float drop = exp(-dot(d, d) / (u_radius * u_radius));
+  /* saturating input: scribbling in one spot can never pile water
+     past a modest level, so no flat "dead zones" can form */
+  info.r = clamp(info.r + drop * u_strength, -0.28, 0.28);
+  frag = info;
+}`;
+
+/* ---------- render pass ---------- */
+
+const RENDER_FS = `#version 300 es
+precision highp float;
+uniform sampler2D u_sim;
+uniform vec2 u_texel;
+uniform float u_aspect;
+uniform float u_time;
+in vec2 v_uv;
+out vec4 frag;
+
+const vec3 SUN_DIR   = normalize(vec3(-0.42, 0.52, 0.74));
+const vec3 SUN_COLOR = vec3(1.0, 0.96, 0.86);
+
+/* ----- noise utilities ----- */
+float hash(vec2 p) {
+  p = fract(p * vec2(234.34, 435.345));
+  p += dot(p, p + 34.23);
+  return fract(p.x * p.y);
+}
+float noise(vec2 p) {
+  vec2 i = floor(p), f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash(i), hash(i + vec2(1, 0)), u.x),
+             mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), u.x), u.y);
+}
+float fbm(vec2 p) {
+  float v = 0.0, a = 0.5;
+  for (int i = 0; i < 4; i++) { v += a * noise(p); p *= 2.07; a *= 0.5; }
+  return v;
+}
+
+/* ----- animated underwater light caustics ----- */
+float caustic(vec2 p, float t) {
+  /* the iterated-distortion pattern needs the original wrapped domain,
+     otherwise the 1/length terms blow up near the origin */
+  p = mod(p * 6.2831853, 6.2831853) - 250.0;
+  vec2 i = p;
+  float c = 1.0;
+  const float inten = 0.005;
+  for (int n = 0; n < 4; n++) {
+    float tt = t * (1.0 - 3.5 / float(n + 1));
+    i = p + vec2(cos(tt - i.x) + sin(tt + i.y),
+                 sin(tt - i.y) + cos(tt + i.x));
+    c += 1.0 / length(vec2(p.x / (sin(i.x + tt) / inten),
+                           p.y / (cos(i.y + tt) / inten)));
+  }
+  c /= 4.0;
+  c = 1.17 - pow(c, 1.4);
+  return pow(abs(c), 7.0);
+}
+
+float height(vec2 uv) { return texture(u_sim, uv).r; }
+
+/* ----- lake / pool floor: sand, ripples, pebbles ----- */
+vec3 floorColor(vec2 p, float depth) {
+  vec3 sand = vec3(0.86, 0.74, 0.52);
+  float grain = fbm(p * 11.0);
+  sand *= 0.90 + 0.18 * grain;
+  /* wavy sand ridges sculpted by currents */
+  float ridge = sin(p.y * 26.0 + fbm(p * 4.0) * 9.0 + p.x * 3.0);
+  sand *= 0.92 + 0.10 * ridge;
+  /* scattered smooth pebbles */
+  vec2 cell = floor(p * 7.0);
+  vec2 cuv  = fract(p * 7.0) - 0.5;
+  float rnd = hash(cell);
+  if (rnd > 0.87) {
+    vec2 off = (vec2(hash(cell + 1.3), hash(cell + 2.7)) - 0.5) * 0.4;
+    float d = length(cuv - off);
+    float size = 0.10 + 0.10 * hash(cell + 5.1);
+    float stone = smoothstep(size, size - 0.07, d);
+    vec3 stoneCol = mix(vec3(0.30, 0.28, 0.26), vec3(0.48, 0.44, 0.40),
+                        hash(cell + 9.7));
+    /* simple top-lit shading on the pebble */
+    stoneCol *= 0.75 + 0.5 * smoothstep(size, -size, d - (cuv.y - off.y));
+    sand = mix(sand, stoneCol, stone);
+  }
+  /* darker silt accumulates where the water is deep */
+  sand = mix(sand, vec3(0.25, 0.30, 0.28), smoothstep(1.2, 3.2, depth) * 0.55);
+  return sand;
+}
+
+/* ----- sky for reflections ----- */
+vec3 skyColor(vec3 r) {
+  float up = clamp(r.z, 0.0, 1.0);
+  vec3 sky = mix(vec3(0.56, 0.72, 0.86), vec3(0.18, 0.42, 0.72), pow(up, 0.6));
+  /* drifting reflected clouds */
+  float cl = fbm(r.xy * 2.6 + vec2(u_time * 0.015, 0.0));
+  sky = mix(sky, vec3(1.0), smoothstep(0.55, 0.85, cl) * 0.5 * up);
+  /* sun halo */
+  float s = max(dot(r, SUN_DIR), 0.0);
+  sky += SUN_COLOR * pow(s, 18.0) * 0.45;
+  return sky;
+}
+
+void main() {
+  vec2 uv = v_uv;
+  vec2 px = u_texel;
+
+  /* --- surface normal from the heightfield ---
+     wide (1.5-texel) stencil + linear filtering smooths out
+     the sim-grid facets that read as dots on screen          */
+  float h  = height(uv);
+  float hl = height(uv - vec2(px.x * 1.5, 0.0));
+  float hr = height(uv + vec2(px.x * 1.5, 0.0));
+  float hb = height(uv - vec2(0.0, px.y * 1.5));
+  float ht = height(uv + vec2(0.0, px.y * 1.5));
+  float lap = (hl + hr + hb + ht) - 4.0 * h;
+
+  vec3 n = normalize(vec3((hl - hr) * 40.0, (hb - ht) * 40.0, 1.0));
+
+  /* gentle ambient breeze ripples so still water stays alive */
+  vec2 wp = vec2(uv.x * u_aspect, uv.y);
+  float amb1 = noise(wp * 9.0 + vec2(u_time * 0.55, u_time * 0.30));
+  float amb2 = noise(wp * 15.0 - vec2(u_time * 0.42, u_time * 0.66));
+  n.xy += (vec2(amb1, amb2) - 0.5) * 0.022;
+  n = normalize(n);
+
+  /* --- water depth field: shallow shore fading into deep --- */
+  float dn = fbm(wp * 1.7);
+  float depth = mix(0.55, 4.3,
+      clamp(smoothstep(0.05, 0.95, uv.y * 0.62 + dn * 0.40), 0.0, 1.0));
+  depth += h * 1.5;   /* waves locally change the optical path */
+  depth = max(depth, 0.08);
+
+  /* --- refracted view of the floor --- */
+  float refrAmt = 0.075 * clamp(depth, 0.3, 1.6);
+  vec2 ruv = uv + n.xy * refrAmt;
+  vec2 rp  = vec2(ruv.x * u_aspect, ruv.y);
+  vec3 bottom = floorColor(rp, depth);
+
+  /* light focused by the waves (real caustics from the sim)... */
+  float simCaustic = clamp(1.0 - lap * 320.0, 0.0, 2.4);
+  simCaustic = pow(simCaustic, 2.0);
+  /* ...plus ambient sunlight caustics dancing on the floor */
+  float ambCaustic = clamp(caustic(rp * 1.9 + n.xy * 1.5, u_time * 0.6), 0.0, 1.6);
+  float causticLight = mix(1.0, simCaustic, 0.55) + ambCaustic * 0.9;
+  /* caustics wash out as the floor gets deeper */
+  causticLight = mix(causticLight, 1.0, smoothstep(0.8, 3.2, depth) * 0.65);
+  bottom *= 0.55 + 0.32 * causticLight;
+
+  /* waves cast soft moving shadows on the floor */
+  float shadow = clamp(1.0 - max(-lap * 240.0, 0.0), 0.55, 1.0);
+  bottom *= shadow;
+
+  /* --- light absorption through the water column --- */
+  vec3 absorb = vec3(0.38, 0.135, 0.078);     /* red dies first */
+  vec3 transmit = exp(-absorb * depth * 1.9);
+  vec3 deepWater = vec3(0.012, 0.21, 0.30);
+  vec3 refracted = bottom * transmit + deepWater * (1.0 - transmit);
+
+  /* subtle scattering glow in the shallows */
+  refracted += vec3(0.02, 0.07, 0.075) * (1.0 - smoothstep(0.0, 1.4, depth));
+
+  /* --- reflection with Fresnel --- */
+  vec3 V = normalize(vec3((0.5 - uv) * vec2(u_aspect, 1.0) * 0.55, 1.0));
+  vec3 R = reflect(-V, n);
+  R.z = abs(R.z);
+  vec3 sky = skyColor(R);
+  float fresnel = 0.065 + 0.935 * pow(1.0 - clamp(dot(n, V), 0.0, 1.0), 5.0);
+  /* cap the reflective whiteness on steep wave faces */
+  vec3 col = mix(refracted, sky, clamp(fresnel, 0.0, 0.30));
+
+  /* --- sun glints: tight sparkle + soft glow halo --- */
+  float specBase = max(dot(R, SUN_DIR), 0.0);
+  col += SUN_COLOR * (pow(specBase, 480.0) * 3.2 + pow(specBase, 56.0) * 0.22);
+
+  /* directional shading: wave faces toward the sun catch light */
+  float lit = clamp(dot(n, SUN_DIR), 0.0, 1.0);
+  col *= 0.88 + 0.26 * lit;
+
+  /* foam / bright glow along energetic wave crests */
+  float slope = length(vec2(hl - hr, hb - ht));
+  float crest = smoothstep(0.28, 0.65, abs(h) * 2.0 + slope * 5.0);
+  col = mix(col, vec3(0.88, 0.96, 1.0), crest * 0.035);
+
+  /* gentle vignette to focus the scene */
+  float vig = 1.0 - 0.30 * pow(length((uv - 0.5) * vec2(u_aspect, 1.0)) * 1.05, 2.4);
+  col *= vig;
+
+  /* filmic-ish tonemap + gamma */
+  col = col / (col + 0.85) * 1.55;
+  col = pow(clamp(col, 0.0, 1.0), vec3(1.0 / 2.2));
+
+  frag = vec4(col, 1.0);
+}`;
+
+const simProg    = program(SIM_FS),    simU    = uniforms(simProg);
+const dropProg   = program(DROP_FS),   dropU   = uniforms(dropProg);
+const renderProg = program(RENDER_FS), renderU = uniforms(renderProg);
+
+/* ---------- ping-pong float textures ----------
+   The sim grid matches the canvas aspect ratio so waves
+   propagate as true circles in screen space.            */
+
+const SIM_BASE = 640;
+const MAX_TEX = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+let SIM_W = SIM_BASE, SIM_H = SIM_BASE;
+
+function makeTarget() {
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, SIM_W, SIM_H, 0,
+                gl.RGBA, gl.HALF_FLOAT, null);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  const fbo = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0,
+                          gl.TEXTURE_2D, tex, 0);
+  if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+    fail(); throw new Error("FBO incomplete");
+  }
+  return { tex, fbo };
+}
+let ping, pong;
+function swap() { const t = ping; ping = pong; pong = t; }
+
+/* ---------- sizing ---------- */
+
+let aspect = 1;
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = Math.floor(canvas.clientWidth * dpr);
+  const h = Math.floor(canvas.clientHeight * dpr);
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w; canvas.height = h;
+  }
+  aspect = w / h;
+  /* rebuild the sim grid at the canvas aspect (waves stay circular) */
+  const sw = Math.min(Math.round(SIM_BASE * Math.sqrt(aspect)), MAX_TEX, 1024);
+  const sh = Math.min(Math.round(SIM_BASE / Math.sqrt(aspect)), MAX_TEX, 1024);
+  if (!ping || sw !== SIM_W || sh !== SIM_H) {
+    SIM_W = sw; SIM_H = sh;
+    ping = makeTarget(); pong = makeTarget();
+  }
+}
+window.addEventListener("resize", resize);
+resize();
+
+/* ---------- GPU passes ---------- */
+
+function simStep() {
+  gl.useProgram(simProg);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, pong.fbo);
+  gl.viewport(0, 0, SIM_W, SIM_H);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, ping.tex);
+  gl.uniform1i(simU.u_tex, 0);
+  gl.uniform2f(simU.u_texel, 1 / SIM_W, 1 / SIM_H);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  swap();
+}
+
+/* cap splats per frame: floods of pointer events would otherwise run
+   thousands of GPU passes whose rounding noise roughens the surface */
+let dropsThisFrame = 0;
+const MAX_DROPS_PER_FRAME = 30;
+
+function addDrop(x, y, radius, strength) {
+  if (++dropsThisFrame > MAX_DROPS_PER_FRAME) return;
+  gl.useProgram(dropProg);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, pong.fbo);
+  gl.viewport(0, 0, SIM_W, SIM_H);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, ping.tex);
+  gl.uniform1i(dropU.u_tex, 0);
+  gl.uniform2f(dropU.u_center, x, y);
+  gl.uniform1f(dropU.u_radius, radius);
+  gl.uniform1f(dropU.u_strength, strength);
+  gl.uniform1f(dropU.u_aspect, aspect);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  swap();
+}
+
+function render(time) {
+  gl.useProgram(renderProg);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, ping.tex);
+  gl.uniform1i(renderU.u_sim, 0);
+  gl.uniform2f(renderU.u_texel, 1 / SIM_W, 1 / SIM_H);
+  gl.uniform1f(renderU.u_aspect, aspect);
+  gl.uniform1f(renderU.u_time, time);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+
+/* ---------- pointer interaction (mouse + multi-touch) ---------- */
+
+const pointers = new Map();
+const hint = document.getElementById("hint");
+let interacted = false;
+
+function toUV(e) {
+  const r = canvas.getBoundingClientRect();
+  return [(e.clientX - r.left) / r.width,
+          1 - (e.clientY - r.top) / r.height];
+}
+
+canvas.addEventListener("pointerdown", e => {
+  e.preventDefault();
+  try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+  const [x, y] = toUV(e);
+  pointers.set(e.pointerId, { x, y, t: performance.now() });
+  addDrop(x, y, 0.0078, -0.13);         /* finger/cursor pushes water down */
+  if (!interacted) {
+    interacted = true;
+    hint.classList.add("hidden");
+    setTimeout(() => ui.classList.add("hidden"), 6000);
+  }
+});
+
+/* after the panel auto-hides, it comes back whenever the
+   mouse or finger is in the upper-left corner of the screen */
+const ui = document.getElementById("ui");
+function cornerUI(e) {
+  if (!interacted) return;
+  const show = e.clientX < 230 && e.clientY < 230;
+  ui.classList.toggle("hidden", !show);
+}
+window.addEventListener("pointermove", cornerUI);
+window.addEventListener("pointerdown", cornerUI);
+
+canvas.addEventListener("pointermove", e => {
+  const prev = pointers.get(e.pointerId);
+  if (!prev) return;
+  e.preventDefault();
+  const [x, y] = toUV(e);
+  const now = performance.now();
+  const dx = x - prev.x, dy = y - prev.y;
+  const dist = Math.hypot(dx * aspect, dy);
+  const dt = Math.max(now - prev.t, 1);
+  const speed = Math.min(dist / dt * 1000, 3.0);
+  /* lay drops along the swipe so fast strokes leave a continuous wake */
+  const steps = Math.max(1, Math.min(Math.ceil(dist / 0.008), 18));
+  const strength = -Math.min(0.03 + speed * 0.045, 0.16);
+  for (let i = 1; i <= steps; i++) {
+    const f = i / steps;
+    addDrop(prev.x + dx * f, prev.y + dy * f, 0.0065, strength / steps * 2.2);
+  }
+  pointers.set(e.pointerId, { x, y, t: now });
+});
+
+function release(e) {
+  pointers.delete(e.pointerId);
+  try { canvas.releasePointerCapture(e.pointerId); } catch (_) {}
+}
+canvas.addEventListener("pointerup", release);
+canvas.addEventListener("pointercancel", release);
+canvas.addEventListener("contextmenu", e => e.preventDefault());
+
+/* ---------- UI: rain & calm ---------- */
+
+let rain = false;
+const btnRain = document.getElementById("btnRain");
+btnRain.addEventListener("click", () => {
+  rain = !rain;
+  btnRain.classList.toggle("on", rain);
+});
+document.getElementById("btnCalm").addEventListener("click", () => {
+  for (const tgt of [ping, pong]) {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, tgt.fbo);
+    gl.clearColor(0, 0, 0, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+  }
+});
+
+/* ---------- main loop ---------- */
+
+let last = performance.now();
+let accumulator = 0;
+const STEP_MS = 1000 / 120;     /* fixed 120 Hz physics for stability */
+
+function frame(now) {
+  const dt = Math.min(now - last, 100);
+  last = now;
+  accumulator += dt;
+  dropsThisFrame = 0;
+
+  if (rain && Math.random() < dt * 0.010)
+    addDrop(0.05 + Math.random() * 0.9, 0.05 + Math.random() * 0.9,
+            0.005 + Math.random() * 0.005, -(0.05 + Math.random() * 0.08));
+
+  let steps = 0;
+  while (accumulator >= STEP_MS && steps < 6) {
+    simStep();
+    accumulator -= STEP_MS;
+    steps++;
+  }
+  if (steps === 6) accumulator = 0;   /* don't spiral on slow devices */
+
+  render(now * 0.001);
+  requestAnimationFrame(frame);
+}
+
+/* a few welcome ripples so the first frame isn't flat */
+addDrop(0.50, 0.55, 0.020, -0.16);
+addDrop(0.30, 0.40, 0.012, -0.12);
+addDrop(0.72, 0.62, 0.012, -0.12);
+
+canvas.addEventListener("webglcontextlost", e => { e.preventDefault(); fail(); });
+
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
